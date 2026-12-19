@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Convert source images into content-addressed Dreamcast textures.
+
+Each image is VQ-compressed to PVR, stored under the BLAKE2s-128 of the
+converted bytes in content/assets/, and listed in content/assets.json
+(name -> id) for the room definitions and pack builder.
+
+    tools/pop-assets [--size 256] art01=img/a.jpg img/b.png
+"""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+try:
+    from PIL import Image
+except ImportError:
+    sys.exit("needs python-pillow")
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+PVRTEX = REPO / "build" / "pvrtex.elf"
+
+
+def pot(n, cap):
+    """Round down to a power of two (keeps VRAM use predictable)."""
+    p = 1
+    while p * 2 <= min(n, cap):
+        p *= 2
+    return p
+
+
+def convert(src: pathlib.Path, size: int, out_dir: pathlib.Path):
+    with Image.open(src) as im:
+        im = im.convert("RGB")
+
+        # Centre-crop to square before scaling; resizing 4:3 straight to a
+        # square would distort it.
+        w, h = im.size
+        edge = min(w, h)
+        im = im.crop(((w - edge) // 2, (h - edge) // 2,
+                      (w + edge) // 2, (h + edge) // 2))
+
+        im = im.resize((size, size), Image.LANCZOS)
+
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            im.save(tmp.name)
+            png = tmp.name
+
+    pvr = pathlib.Path(tempfile.mktemp(suffix=".pvr"))
+    subprocess.run([str(PVRTEX), "-i", png, "-o", str(pvr), "-f", "RGB565", "-c"],
+                   check=True, capture_output=True)
+
+    data = pvr.read_bytes()
+
+    # Strip the PVRT header so the stored asset is raw texture data. Skipping
+    # it at runtime would hand pvr_txr_load a misaligned pointer (16 bytes into
+    # a 32-byte-aligned buffer), which silently uploads garbage. Dimensions and
+    # format come from the room definition.
+    if data[:4] == b"PVRT":
+        declared = int.from_bytes(data[4:8], "little")
+        data = data[16:16 + declared] if declared else data[16:]
+    elif data[:4] == b"GBIX":
+        skip = 8 + int.from_bytes(data[4:8], "little")
+        if data[skip:skip + 4] == b"PVRT":
+            declared = int.from_bytes(data[skip + 4:skip + 8], "little")
+            data = data[skip + 16:skip + 16 + declared]
+    pathlib.Path(png).unlink(missing_ok=True)
+    pvr.unlink(missing_ok=True)
+
+    # Asset id: BLAKE2s-256 truncated to 128 bits.
+    aid = hashlib.blake2s(data).digest()[:16]
+    (out_dir / aid.hex()).write_bytes(data)
+    return aid.hex(), len(data)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--size", type=int, default=256, help="texture edge, power of two")
+    ap.add_argument("--out", default=str(REPO / "content" / "assets"))
+    ap.add_argument("--index", default=str(REPO / "content" / "assets.json"))
+    ap.add_argument("images", nargs="+", help="name=path pairs, or bare paths")
+    args = ap.parse_args()
+
+    if not PVRTEX.exists():
+        sys.exit(f"{PVRTEX} missing -- run tools/build-pvrtex.sh first")
+
+    if args.size & (args.size - 1):
+        sys.exit("--size must be a power of two")
+
+    out = pathlib.Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    index = {}
+    total = 0
+
+    for spec in args.images:
+        name, _, path = spec.partition("=")
+        if not path:
+            path, name = name, pathlib.Path(name).stem
+
+        src = pathlib.Path(path)
+        if not src.exists():
+            print(f"  skip {name}: no such file", file=sys.stderr)
+            continue
+
+        try:
+            aid, size = convert(src, args.size, out)
+        except subprocess.CalledProcessError as e:
+            print(f"  skip {name}: pvrtex failed ({e})", file=sys.stderr)
+            continue
+        except Exception as e:
+            print(f"  skip {name}: {e}", file=sys.stderr)
+            continue
+
+        index[name] = {"id": aid, "bytes": size, "source": str(src)}
+        total += size
+        print(f"  {name:24s} {aid}  {size//1024:4d}K")
+
+    pathlib.Path(args.index).write_text(json.dumps(index, indent=2))
+    print(f"\n{len(index)} assets, {total//1024} KB total -> {out}")
+    print(f"index -> {args.index}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Development server for DCNetBoot.
+
+HTTP (default port 9080):
+  GET /manifest        signed manifest naming the default payload
+  GET /payload.bin     that payload
+  GET /catalogue       signed title list (content/catalogue.txt)
+  GET /asset/<id>      content-addressed blob from content/assets
+  GET /rooms.lua       signed room script for the rooms demo
+
+Session transport (TCP 9082): one connection, four channels; bulk ranges
+are served only in answer to windowed requests. RPC and PRESENCE frames are
+relayed to every other connected session.
+
+Console log (UDP 9081): printed to stdout.
+
+The console trusts nothing from this server: manifest and catalogue are
+signed, everything else is hash-checked.
+
+    tools/pop-serve [--payload path.bin] [--corrupt-payload] [--wrong-key]
+"""
+
+import argparse
+import hashlib
+import http.server
+import pathlib
+import socket
+import socketserver
+import struct
+import sys
+import threading
+
+try:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey, Ed25519PublicKey)
+except ImportError:
+    sys.exit("needs python-cryptography (pacman -S python-cryptography)")
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+LOADER_VERSION = 1
+
+
+def sign_document(body: bytes, root_key, release_key) -> bytes:
+    """Wrap a document in the pop-cert/pop-sig envelope (see pop_signed.h)."""
+    release_pub = release_key.public_key().public_bytes_raw()
+    return (f"pop-cert {release_pub.hex()} {root_key.sign(release_pub).hex()}\n".encode()
+            + f"pop-sig {release_key.sign(body).hex()}\n".encode()
+            + body)
+
+
+def build_manifest(payload: bytes, root_key, release_key, min_loader: int) -> bytes:
+    body = (
+        "pop-manifest 1\n"
+        f"min_loader_version {min_loader}\n"
+        f"payload {hashlib.blake2s(payload).hexdigest()} {len(payload)}\n"
+    ).encode()
+    return sign_document(body, root_key, release_key)
+
+
+class Content:
+    """Serves current on-disk bytes, reloading when mtime/size change.
+
+    A startup snapshot would sign stale bytes, and the console would happily
+    verify and run old code after a rebuild.
+    """
+
+    def __init__(self, payload_path, assets_dir, rooms_path, root, release, min_loader):
+        self.rooms_path = pathlib.Path(rooms_path)
+        self.catalogue_path = REPO / "content" / "catalogue.txt"
+        self.payload_path = pathlib.Path(payload_path)
+        self.assets_dir = pathlib.Path(assets_dir)
+        self.root = root
+        self.release = release
+        self.min_loader = min_loader
+        self._stamp = None
+        self.payload = b""
+        self.manifest = b""
+        self.assets = {}
+        self._asset_stamp = None
+        self.refresh()
+
+    def refresh(self):
+        try:
+            st = self.payload_path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except FileNotFoundError:
+            return
+
+        if stamp != self._stamp:
+            self._stamp = stamp
+            self.payload = self.payload_path.read_bytes()
+            self.manifest = build_manifest(self.payload, self.root,
+                                           self.release, self.min_loader)
+            print(f"[serve] payload reloaded: {len(self.payload)} bytes, "
+                  f"blake2s {hashlib.blake2s(self.payload).hexdigest()[:16]}...",
+                  flush=True)
+
+    def refresh_assets(self):
+        if not self.assets_dir.is_dir():
+            return
+
+        names = sorted(f.name for f in self.assets_dir.iterdir()
+                       if f.is_file() and len(f.name) == 32)
+        stamp = (tuple(names), self.assets_dir.stat().st_mtime_ns)
+
+        if stamp != self._asset_stamp:
+            self._asset_stamp = stamp
+            self.assets = {n: (self.assets_dir / n).read_bytes() for n in names}
+            print(f"[serve] {len(self.assets)} assets at /asset/<id>", flush=True)
+
+    def asset(self, aid):
+        self.refresh_assets()
+        return self.assets.get(aid)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    content = None
+    corrupt = False
+
+    def _send(self, body, ctype="application/octet-stream"):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path.startswith("/report/"):
+            # Test milestones; the dcload console drops packets under bulk
+            # transfer, so it can't be relied on for pass/fail.
+            print(f"[REPORT] {self.path[len('/report/'):]}", flush=True)
+            self._send(b"ok", "text/plain")
+        elif self.path == "/manifest":
+            self.content.refresh()
+            self._send(self.content.manifest, "text/plain")
+        elif self.path == "/catalogue":
+            try:
+                body = self.content.catalogue_path.read_bytes()
+                self._send(sign_document(body, self.content.root,
+                                         self.content.release), "text/plain")
+            except FileNotFoundError:
+                self.send_error(404)
+        elif self.path in ("/rooms.lua", "/rooms.txt"):
+            # The rooms demo runs this as Lua, so it is signed too.
+            try:
+                body = self.content.rooms_path.read_bytes()
+                self._send(sign_document(body, self.content.root,
+                                         self.content.release), "text/plain")
+            except FileNotFoundError:
+                self.send_error(404)
+        elif self.path.startswith("/asset/"):
+            # Immutable, content-addressed; any static host or CDN can serve
+            # this in production.
+            aid = self.path[len("/asset/"):]
+            blob = self.content.asset(aid)
+            if blob is None:
+                self.send_error(404)
+            else:
+                self._send(blob)
+        elif self.path == "/payload.bin":
+            self.content.refresh()
+            body = self.content.payload
+            if self.corrupt:
+                # Flip one bit to exercise the loader's hash check.
+                body = bytearray(body)
+                body[len(body) // 2] ^= 0x01
+                body = bytes(body)
+            self._send(body)
+        else:
+            self.send_error(404)
+
+    def log_message(self, fmt, *a):
+        sys.stderr.write("[serve] %s - %s\n" % (self.address_string(), fmt % a))
+
+
+# --- session transport -------------------------------------------------------
+
+CH_CONTROL, CH_RPC, CH_PRESENCE, CH_BULK = 0, 1, 2, 3
+CTL_PING, CTL_PONG, CTL_HELLO = 1, 2, 3
+BULK_REQ, BULK_DATA, BULK_SIZE, BULK_MISS = 1, 2, 3, 4
+
+CHUNK = 1024
+
+
+class TransportHandler(socketserver.BaseRequestHandler):
+    """One session connection, four channels.
+
+    Bulk data is sent only in answer to windowed requests, so the console
+    controls how much is in flight; bytes already queued in TCP can't be
+    preempted by higher-priority frames.
+    """
+
+    content = None
+
+    # All live sessions; everyone is in one room.
+    peers = []
+    peers_lock = threading.Lock()
+
+    def send_frame(self, ch, payload):
+        with self.lock:
+            self.request.sendall(struct.pack("<HBB", len(payload), ch, 0) + payload)
+
+    def handle(self):
+        self.lock = threading.Lock()
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        peer = self.client_address[0]
+        print(f"[transport] {peer} connected", flush=True)
+        with TransportHandler.peers_lock:
+            TransportHandler.peers.append(self)
+        try:
+            while True:
+                hdr = self._recv_exact(4)
+                if not hdr:
+                    break
+                length, ch, _flags = struct.unpack("<HBB", hdr)
+                payload = self._recv_exact(length) if length else b""
+                if length and payload is None:
+                    break
+                if ch == CH_CONTROL:
+                    self._control(payload)
+                elif ch == CH_BULK:
+                    self._bulk(payload)
+                elif ch in (CH_RPC, CH_PRESENCE):
+                    self._relay(ch, payload)
+        except (ConnectionResetError, BrokenPipeError, OSError):
+            pass
+        finally:
+            with TransportHandler.peers_lock:
+                if self in TransportHandler.peers:
+                    TransportHandler.peers.remove(self)
+            print(f"[transport] {peer} disconnected", flush=True)
+
+    def _recv_exact(self, n):
+        buf = b""
+        while len(buf) < n:
+            b = self.request.recv(n - len(buf))
+            if not b:
+                return None
+            buf += b
+        return buf
+
+    def _control(self, p):
+        if not p:
+            return
+        if p[0] == CTL_PING and len(p) >= 5:
+            # Reply immediately; this measures control-channel latency.
+            self.send_frame(CH_CONTROL, bytes([CTL_PONG]) + p[1:5])
+        elif p[0] == CTL_HELLO:
+            print("[transport] hello", flush=True)
+
+    def _relay(self, ch, payload):
+        """Forward a game message to every other session (not the sender).
+
+        Send errors are ignored; the dead peer's own handler cleans it up.
+        """
+        with TransportHandler.peers_lock:
+            others = [c for c in TransportHandler.peers if c is not self]
+
+        for c in others:
+            try:
+                c.send_frame(ch, payload)
+            except OSError:
+                pass
+
+    def _bulk(self, p):
+        if not p or p[0] != BULK_REQ or len(p) < 25:
+            return
+        aid = p[1:17].hex()
+        offset, want = struct.unpack("<II", p[17:25])
+        blob = self.content.asset(aid)
+        if blob is None:
+            self.send_frame(CH_BULK, bytes([BULK_MISS]) + p[1:17])
+            return
+        self.send_frame(CH_BULK,
+                        bytes([BULK_SIZE]) + p[1:17] + struct.pack("<I", len(blob)))
+        end = min(offset + want, len(blob))
+        pos = offset
+        while pos < end:
+            n = min(CHUNK, end - pos)
+            self.send_frame(CH_BULK,
+                            bytes([BULK_DATA]) + p[1:17]
+                            + struct.pack("<I", pos) + blob[pos:pos + n])
+            pos += n
+
+
+class TransportServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def bind_log_socket(bind, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((bind, port))
+    return sock
+
+
+def log_listener(sock):
+    """Print console output the Dreamcast sends over UDP.
+
+    Replaces dcload's console once the loader owns the BBA. A dropped datagram
+    loses one line instead of stalling the session."""
+    while True:
+        data, addr = sock.recvfrom(2048)
+        try:
+            text = data.decode("utf-8", "replace").rstrip("\n")
+        except Exception:
+            text = repr(data)
+
+        # Make milestone lines stand out.
+        if "REPORT " in text:
+            text = text.replace("REPORT ", "*** ", 1)
+
+        print(f"{text}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--payload", default=str(REPO / "payloads/launcher/launcher.bin"),
+                    help="raw payload image named by the manifest")
+    ap.add_argument("--rooms", default=str(REPO / "content" / "rooms.lua"),
+                    help="room script served at /rooms.lua")
+    ap.add_argument("--assets", default=str(REPO / "content" / "assets"),
+                    help="directory of hex-named blobs to serve at /asset/<id>")
+    ap.add_argument("--port", type=int, default=9080)
+    ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--transport-port", type=int, default=9082,
+                    help="session transport port (one connection, four channels)")
+    ap.add_argument("--log-port", type=int, default=9081,
+                    help="UDP port for console log output")
+    ap.add_argument("--min-loader-version", type=int, default=1)
+    ap.add_argument("--corrupt-payload", action="store_true",
+                    help="flip one payload bit (loader should reject it)")
+    ap.add_argument("--wrong-key", action="store_true",
+                    help="sign with a key that does not chain to the real root")
+    args = ap.parse_args()
+
+    keydir = REPO / "keys"
+    try:
+        root = Ed25519PrivateKey.from_private_bytes((keydir / "root.key").read_bytes())
+        release = Ed25519PrivateKey.from_private_bytes((keydir / "release.key").read_bytes())
+    except FileNotFoundError:
+        sys.exit("no keys; run tools/pop-keygen first")
+
+    if args.wrong_key:
+        # Replace both keys: a new release key certified by the real root is a
+        # valid rotation and must be accepted.
+        root = Ed25519PrivateKey.generate()
+        release = Ed25519PrivateKey.generate()
+
+    Handler.content = Content(args.payload, args.assets, args.rooms, root,
+                              release, args.min_loader_version)
+    Handler.corrupt = args.corrupt_payload
+    Handler.content.refresh_assets()
+
+    print(f"[serve] payload {args.payload} ({len(Handler.content.payload)} bytes)")
+    print(f"[serve] rebuilt payloads and assets are picked up live; no restart")
+    if args.corrupt_payload:
+        print("[serve] NOTE: serving a deliberately corrupted payload")
+    if args.wrong_key:
+        print("[serve] NOTE: manifest signed by a key that does not chain to root")
+    try:
+        httpd = http.server.ThreadingHTTPServer((args.bind, args.port), Handler)
+    except OSError as e:
+        sys.exit(f"[serve] cannot bind tcp {args.bind}:{args.port}: {e}\n"
+                 f"[serve] something else is already serving. Find it with:\n"
+                 f"[serve]   ss -lntp | grep {args.port}\n"
+                 f"[serve] or stop a stale instance with:\n"
+                 f"[serve]   pkill -f '[t]ools/pop-serve'")
+
+    try:
+        log_sock = bind_log_socket(args.bind, args.log_port)
+    except OSError as e:
+        sys.exit(f"[serve] cannot bind udp {args.bind}:{args.log_port}: {e}")
+
+    print(f"[serve] listening on tcp {args.bind}:{args.port}", flush=True)
+    print(f"[serve] console listening on udp {args.bind}:{args.log_port}", flush=True)
+
+    threading.Thread(target=log_listener, args=(log_sock,), daemon=True).start()
+
+    TransportHandler.content = Handler.content
+    tsrv = TransportServer((args.bind, args.transport_port), TransportHandler)
+    threading.Thread(target=tsrv.serve_forever, daemon=True).start()
+    print(f"[serve] transport listening on tcp {args.bind}:{args.transport_port}",
+          flush=True)
+
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""PC-side session peer for testing without a second Dreamcast.
+
+Connects to pop-serve's session transport like a console and joins the same
+room. Lines typed here arrive on the console's game channels; messages from the
+console are printed. Only the frame format is spoken, so failures point at the
+transport rather than game serialisation.
+
+    tools/pop-peer                     # interactive
+    tools/pop-peer --echo              # bounce back whatever arrives
+    tools/pop-peer --say hello         # send one message and exit
+"""
+
+import argparse
+import socket
+import struct
+import sys
+import threading
+
+CH_CONTROL, CH_RPC, CH_PRESENCE, CH_BULK = 0, 1, 2, 3
+CH_NAME = {CH_CONTROL: "control", CH_RPC: "rpc",
+           CH_PRESENCE: "presence", CH_BULK: "bulk"}
+
+
+def send_frame(sock, ch, payload: bytes):
+    sock.sendall(struct.pack("<HBB", len(payload), ch, 0) + payload)
+
+
+def recv_exact(sock, n):
+    buf = b""
+    while len(buf) < n:
+        b = sock.recv(n - len(buf))
+        if not b:
+            return None
+        buf += b
+    return buf
+
+
+def reader(sock, echo):
+    while True:
+        hdr = recv_exact(sock, 4)
+        if not hdr:
+            print("\n[peer] disconnected", flush=True)
+            return
+        length, ch, _ = struct.unpack("<HBB", hdr)
+        payload = recv_exact(sock, length) if length else b""
+        if payload is None:
+            return
+
+        # Show text if printable, else hex.
+        try:
+            shown = payload.decode()
+            if not shown.isprintable():
+                raise ValueError
+        except (UnicodeDecodeError, ValueError):
+            shown = payload.hex()
+
+        print(f"\r[{CH_NAME.get(ch, ch)}] {shown}", flush=True)
+
+        # Never echo an echo, or two --echo peers in one room loop forever.
+        if echo and ch in (CH_RPC, CH_PRESENCE) and not payload.startswith(b"echo:"):
+            send_frame(sock, ch, b"echo:" + payload)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+            formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=9082)
+    ap.add_argument("--channel", type=int, default=CH_RPC,
+                    help="1=rpc (default), 2=presence")
+    ap.add_argument("--echo", action="store_true",
+                    help="bounce every message back (round-trip test)")
+    ap.add_argument("--say", help="send one message and exit")
+    args = ap.parse_args()
+
+    sock = socket.create_connection((args.host, args.port))
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    print(f"[peer] connected to {args.host}:{args.port}", flush=True)
+
+    if args.say:
+        send_frame(sock, args.channel, args.say.encode())
+        print(f"[peer] sent on {CH_NAME.get(args.channel, args.channel)}: {args.say}")
+        return
+
+    threading.Thread(target=reader, args=(sock, args.echo), daemon=True).start()
+
+    if args.echo:
+        print("[peer] echoing; Ctrl-C to stop", flush=True)
+        threading.Event().wait()
+
+    print("[peer] type to send, Ctrl-D to quit")
+    for line in sys.stdin:
+        line = line.rstrip("\n")
+        if line:
+            send_frame(sock, args.channel, line.encode())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

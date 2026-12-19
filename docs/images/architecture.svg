@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="620" viewBox="0 0 1280 620" font-family="DejaVu Sans, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#3b4252"/>
+    </marker>
+    <marker id="arrow-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8f5b2e"/>
+    </marker>
+    <style>
+      .title { font-size: 26px; font-weight: 700; fill: #2e3440; }
+      .sub   { font-size: 14px; fill: #5e6676; }
+      .h     { font-size: 17px; font-weight: 700; fill: #2e3440; }
+      .t     { font-size: 13px; fill: #3b4252; }
+      .m     { font-size: 12px; fill: #3b4252; font-family: "DejaVu Sans Mono", Menlo, monospace; }
+      .lbl   { font-size: 12px; fill: #5e6676; }
+      .step  { font-size: 13px; font-weight: 700; fill: #ffffff; }
+      .box   { stroke-width: 1.5; rx: 10; }
+    </style>
+  </defs>
+
+  <rect width="1280" height="620" fill="#fbfbf8"/>
+  <text x="40" y="52" class="title">DCNetBoot</text>
+  <text x="40" y="76" class="sub">Immutable Dreamcast bootloader: fetch, verify, then run signed payloads over a Broadband Adapter</text>
+
+  <!-- 1. Boot disc -->
+  <g transform="translate(40,120)">
+    <rect class="box" width="210" height="250" fill="#e8eef7" stroke="#5a7bb5"/>
+    <circle cx="24" cy="26" r="13" fill="#5a7bb5"/><text x="24" y="31" class="step" text-anchor="middle">1</text>
+    <text x="46" y="32" class="h">Boot disc</text>
+    <text x="16" y="66" class="m">1ST_READ.BIN</text>
+    <text x="16" y="84" class="t">boot stub copies the</text>
+    <text x="16" y="100" class="t">loader high in RAM</text>
+    <text x="16" y="132" class="m">LOADER.BIN</text>
+    <text x="16" y="150" class="t">links at 0x8CEC0000</text>
+    <text x="16" y="166" class="t">holds the root public key</text>
+    <text x="16" y="198" class="m">SERVER.TXT</text>
+    <text x="16" y="216" class="t">server address, editable</text>
+    <text x="16" y="232" class="t">without a rebuild</text>
+  </g>
+
+  <!-- 2. Network fetch -->
+  <g transform="translate(290,120)">
+    <rect class="box" width="210" height="250" fill="#eef5ea" stroke="#6a9a52"/>
+    <circle cx="24" cy="26" r="13" fill="#6a9a52"/><text x="24" y="31" class="step" text-anchor="middle">2</text>
+    <text x="46" y="32" class="h">Network fetch</text>
+    <text x="16" y="66" class="t">DHCP over the BBA, then</text>
+    <text x="16" y="82" class="t">plain HTTP/1.1 GET:</text>
+    <text x="16" y="110" class="m">/manifest</text>
+    <text x="16" y="128" class="m">/payload.bin</text>
+    <text x="16" y="146" class="m">/catalogue</text>
+    <text x="16" y="164" class="m">/asset/&lt;id&gt;</text>
+    <text x="16" y="196" class="t">image written straight to</text>
+    <text x="16" y="212" class="t">0x8C010000 via the</text>
+    <text x="16" y="228" class="t">uncached P2 alias</text>
+  </g>
+
+  <!-- 3. Verify -->
+  <g transform="translate(540,120)">
+    <rect class="box" width="210" height="250" fill="#f8ecec" stroke="#b05a5a"/>
+    <circle cx="24" cy="26" r="13" fill="#b05a5a"/><text x="24" y="31" class="step" text-anchor="middle">3</text>
+    <text x="46" y="32" class="h">Verify</text>
+    <text x="16" y="66" class="t">Ed25519 chain:</text>
+    <text x="16" y="90" class="m">root key (on disc)</text>
+    <text x="30" y="106" class="lbl">signs</text>
+    <text x="16" y="122" class="m">release key</text>
+    <text x="30" y="138" class="lbl">signs</text>
+    <text x="16" y="154" class="m">manifest, catalogue</text>
+    <text x="16" y="188" class="t">payload: BLAKE2s-256 and</text>
+    <text x="16" y="204" class="t">size must match before</text>
+    <text x="16" y="220" class="t">anything executes</text>
+  </g>
+
+  <!-- 4. Content store -->
+  <g transform="translate(790,120)">
+    <rect class="box" width="210" height="250" fill="#f3eef8" stroke="#7d62a8"/>
+    <circle cx="24" cy="26" r="13" fill="#7d62a8"/><text x="24" y="31" class="step" text-anchor="middle">4</text>
+    <text x="46" y="32" class="h">Content store</text>
+    <text x="16" y="66" class="t">assets named by hash</text>
+    <text x="16" y="82" class="m">BLAKE2s-256[0:16]</text>
+    <text x="16" y="112" class="t">resolve order:</text>
+    <text x="16" y="130" class="m">RAM -&gt; disc pack -&gt; net</text>
+    <text x="16" y="162" class="t">large files stream as</text>
+    <text x="16" y="178" class="t">256 KiB chunks, each</text>
+    <text x="16" y="194" class="t">hashed before a read</text>
+    <text x="16" y="210" class="t">sees it (CIN2 index,</text>
+    <text x="16" y="226" class="t">mounted as a KOS VFS)</text>
+  </g>
+
+  <!-- 5. Payload run -->
+  <g transform="translate(1040,120)">
+    <rect class="box" width="200" height="250" fill="#fbf1e4" stroke="#c2873f"/>
+    <circle cx="24" cy="26" r="13" fill="#c2873f"/><text x="24" y="31" class="step" text-anchor="middle">5</text>
+    <text x="46" y="32" class="h">Payload runs</text>
+    <text x="16" y="66" class="t">quiesce PVR, AICA,</text>
+    <text x="16" y="82" class="t">maple, ASIC; sync icache</text>
+    <text x="16" y="114" class="m">0x8C010000</text>
+    <text x="16" y="132" class="t">own KOS + libpop, own</text>
+    <text x="16" y="148" class="t">main loop and renderer</text>
+    <text x="16" y="180" class="t">returns to the loader,</text>
+    <text x="16" y="196" class="t">optionally naming the</text>
+    <text x="16" y="212" class="t">next payload by id</text>
+  </g>
+
+  <!-- forward arrows -->
+  <line x1="250" y1="245" x2="286" y2="245" stroke="#3b4252" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="500" y1="245" x2="536" y2="245" stroke="#3b4252" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="750" y1="245" x2="786" y2="245" stroke="#3b4252" stroke-width="2" marker-end="url(#arrow)"/>
+  <line x1="1000" y1="245" x2="1036" y2="245" stroke="#3b4252" stroke-width="2" marker-end="url(#arrow)"/>
+
+  <!-- return path -->
+  <path d="M1140,370 L1140,420 L395,420 L395,374" fill="none" stroke="#8f5b2e" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow-ret)"/>
+  <text x="768" y="440" class="lbl" text-anchor="middle">return to loader: fetch and verify the selected successor (launcher -&gt; game -&gt; launcher)</text>
+
+  <!-- server -->
+  <g transform="translate(290,480)">
+    <rect class="box" width="710" height="96" fill="#ffffff" stroke="#9aa3b2" stroke-dasharray="4 3"/>
+    <text x="16" y="28" class="h">Server (tools/pop-serve)</text>
+    <text x="16" y="52" class="t">signs the manifest and catalogue with the release key; serves blobs from a flat content store</text>
+    <text x="16" y="72" class="t">session transport on one TCP connection: CONTROL, RPC, PRESENCE, BULK (windowed pulls)</text>
+    <text x="16" y="88" class="lbl">transport is untrusted: everything that matters is checked on the console</text>
+  </g>
+  <line x1="330" y1="480" x2="330" y2="376" stroke="#9aa3b2" stroke-width="1.5" stroke-dasharray="4 3" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+</svg>

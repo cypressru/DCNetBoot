@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Publish payloads into the content store and write content/catalogue.txt.
+
+Payloads are ordinary assets: the loader fetches /asset/<id> and checks the
+hash against the signed catalogue. Titles sharing an engine share one blob.
+
+The in-repo demo payloads are always listed; extra titles come from
+content/titles.json (see docs/catalogue.md).
+
+    tools/pop-catalogue [--out content/catalogue.txt]
+"""
+
+import argparse
+import hashlib
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+ASSETS = REPO / "content" / "assets"
+
+
+def publish(path: pathlib.Path) -> tuple[str, int]:
+    """Copy a file into the content store under its own hash."""
+    data = path.read_bytes()
+    aid = hashlib.blake2s(data).digest()[:16].hex()
+    (ASSETS / aid).write_bytes(data)
+    return aid, len(data)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out", default=str(REPO / "content" / "catalogue.txt"))
+    args = ap.parse_args()
+
+    ASSETS.mkdir(parents=True, exist_ok=True)
+
+    index_path = REPO / "content" / "assets.json"
+    art = json.loads(index_path.read_text()) if index_path.exists() else {}
+
+    # `payload` names a self-contained binary; `engine` plus `content_dir`
+    # names a shared runtime and the data it should load.
+    titles = [
+        {"slug": "gallery", "name": "Gallery", "cover": "art01",
+         "payload": REPO / "payloads/rooms/rooms.bin",
+         "elf": REPO / "payloads/rooms/rooms.elf"},
+        {"slug": "nettest", "name": "Transport Diagnostics", "cover": "art05",
+         "payload": REPO / "payloads/nettest/nettest.bin",
+         "elf": REPO / "payloads/nettest/nettest.elf"},
+        {"slug": "luabench", "name": "Lua Benchmark", "cover": "art09",
+         "payload": REPO / "payloads/luabench/luabench.bin",
+         "elf": REPO / "payloads/luabench/luabench.elf"},
+    ]
+
+    extra = REPO / "content" / "titles.json"
+    if extra.exists():
+        for t in json.loads(extra.read_text()):
+            for key in ("payload", "elf", "content_dir", "content_overlay"):
+                if key in t:
+                    t[key] = pathlib.Path(t[key]).expanduser()
+            titles.append(t)
+
+    lines = [
+        "pop-catalogue 1",
+        "",
+    ]
+
+    published = 0
+
+    for t in titles:
+        path = t.get("payload")
+        elf = t.get("elf") or (path if path and path.suffix == ".elf" else None)
+
+        if elf and elf.exists():
+            subprocess.run([str(REPO / "tools" / "pop-verify-payload"), str(elf)], check=True)
+
+        # The loader copies a raw image to 0x8C010000 and jumps, so an .elf
+        # must be objcopy'd first.
+        if path and path.exists() and t.get("objcopy"):
+            raw = REPO / "build" / (path.stem + ".bin")
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([shutil.which("kos-objcopy") or shutil.which("sh-elf-objcopy")
+                            or "sh-elf-objcopy",
+                            "-O", "binary", str(path), str(raw)], check=True)
+            path = raw
+
+        if path and not path.exists():
+            print(f"  skip {t['slug']}: {path.name} not built", file=sys.stderr)
+            continue
+
+        # Engine-hosted titles publish a data directory via pop-content, which
+        # emits the index pop_vfs mounts.
+        content = None
+
+        # Stage content_include entries from content_dir, then lay
+        # content_overlay on top. Shared files dedupe by hash.
+        if t.get("content_overlay"):
+            stage = REPO / "build" / "content" / t["slug"]
+            if stage.exists():
+                shutil.rmtree(stage)
+            stage.mkdir(parents=True)
+
+            for name in t.get("content_include") or []:
+                src = t["content_dir"] / name
+                if src.is_dir():
+                    shutil.copytree(src, stage / name)
+                elif src.exists():
+                    shutil.copy2(src, stage / name)
+
+            shutil.copytree(t["content_overlay"], stage, dirs_exist_ok=True)
+
+            t = {**t, "content_dir": stage, "content_include": None}
+
+        if t.get("content_dir"):
+            cmd = [sys.executable, str(REPO / "tools" / "pop-content"),
+                   str(t["content_dir"])]
+            # Optional per-file size cap; streaming means there is no inherent
+            # limit.
+            if t.get("max_bytes"):
+                cmd += ["--max-bytes", str(t["max_bytes"])]
+            if t.get("content_include"):
+                cmd += ["--include", *t["content_include"]]
+
+            r = subprocess.run(cmd, capture_output=True, text=True)
+
+            if r.returncode != 0:
+                print(f"  skip {t['slug']}: {r.stderr.strip()}", file=sys.stderr)
+                continue
+
+            # Last line is "  index <hex> <bytes>".
+            tail = [l for l in r.stdout.splitlines() if l.strip().startswith("index ")]
+            if not tail:
+                print(f"  skip {t['slug']}: pop-content named no index",
+                      file=sys.stderr)
+                continue
+
+            _, cid, cbytes = tail[-1].split()
+            content = (cid, int(cbytes))
+            for line in r.stdout.splitlines():
+                if line.strip() and not line.strip().startswith("index "):
+                    print(f"  {t['slug']:12s}{line}")
+
+        lines.append(f"title {t['slug']}")
+        lines.append(f"name {t['name']}")
+
+        cover = art.get(t.get("cover", ""))
+        if cover:
+            lines.append(f"cover {cover['id']} {cover['bytes']}")
+
+        if path:
+            aid, size = publish(path)
+            lines.append(f"payload {aid} {size}")
+            published += 1
+            print(f"  {t['slug']:12s} {aid}  {size // 1024:4d}K  {path.name}")
+
+        if t.get("engine"):
+            lines.append(f"engine {t['engine']}")
+
+        if content:
+            lines.append(f"content {content[0]} {content[1]}")
+            print(f"  {t['slug']:12s} {content[0]}  index, engine={t.get('engine', '-')}")
+
+        lines.append("")
+
+    doc = "\n".join(lines) + "\n"
+    out = pathlib.Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(doc)
+
+    print(f"\n{published} titles published, catalogue -> {out.relative_to(REPO)}")
+
+
+if __name__ == "__main__":
+    main()

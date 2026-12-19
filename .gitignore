@@ -1,0 +1,21 @@
+# Build output
+*.o
+*.a
+*.elf
+*.bin
+build/
+loader/romdisk/
+romdisk.img
+romdisk_tmp.c
+last-run.log
+__pycache__/
+*.pyc
+
+# Patched KallistiOS, created by tools/setup-kos.sh
+vendor/
+
+# Signing keys. Never commit these.
+keys/
+
+# Converted assets and generated content
+content/

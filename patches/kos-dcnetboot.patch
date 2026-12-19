@@ -1,0 +1,148 @@
+--- a/kernel/net/net_tcp.c
++++ b/kernel/net/net_tcp.c
+@@ -292,8 +292,10 @@
+     sock->domain = domain;
+     sock->sock = hnd->fd;
+     sock->hop_limit = TCP_DEFAULT_HOPS;
+-    sock->rcvbuf_sz = TCP_DEFAULT_WINDOW;
+-    sock->sndbuf_sz = TCP_DEFAULT_WINDOW;
++    /* DCNetBoot: smaller defaults for a 16 MB console. A 32 KB receive
++     * window measured better than larger ones on both latency and throughput. */
++    sock->rcvbuf_sz = 32 * 1024;
++    sock->sndbuf_sz = 4 * 1024;
+ 
+     if(rwsem_write_lock_irqsafe(&tcp_sem)) {
+         free(sock);
+@@ -435,7 +437,10 @@
+ 
+             tcp_send_fin_ack(sock);
+             ++sock->data.snd.nxt;
+-            sock->state = TCP_STATE_CLOSING;
++            /* DCNetBoot: close() from CLOSE_WAIT is a passive close, which
++             * RFC 793 puts in LAST-ACK. CLOSING routes through TIME-WAIT and
++             * holds the socket and its buffers for 2*MSL. */
++            sock->state = TCP_STATE_LAST_ACK;
+             goto ret_no_remove;
+ 
+         case TCP_STATE_CLOSED | TCP_STATE_RESET:
+@@ -1034,14 +1039,18 @@
+        includes setting up all the data we need for that). */
+     sock->remote_addr = realaddr6;
+ 
+-    if(!(sock->data.rcvbuf = (uint8_t *)malloc(sock->rcvbuf_sz))) {
++    /* DCNetBoot: setsockopt(SO_RCVBUF/SO_SNDBUF) before connect() already
++     * allocated a buffer; allocating unconditionally here leaked it. */
++    if(!sock->data.rcvbuf
++       && !(sock->data.rcvbuf = (uint8_t *)malloc(sock->rcvbuf_sz))) {
+         errno = ENOBUFS;
+         mutex_unlock(&sock->mutex);
+         rwsem_write_unlock(&tcp_sem);
+         return -1;
+     }
+ 
+-    if(!(sock->data.sndbuf = (uint8_t *)malloc(sock->sndbuf_sz))) {
++    if(!sock->data.sndbuf
++       && !(sock->data.sndbuf = (uint8_t *)malloc(sock->sndbuf_sz))) {
+         errno = ENOBUFS;
+         mutex_unlock(&sock->mutex);
+         rwsem_write_unlock(&tcp_sem);
+@@ -3062,7 +3071,8 @@
+                         i->state = TCP_STATE_FIN_WAIT_1;
+                     }
+                     else {
+-                        i->state = TCP_STATE_CLOSING;
++                        /* DCNetBoot: passive close, see above. */
++                        i->state = TCP_STATE_LAST_ACK;
+                     }
+ 
+                     tcp_send_fin_ack(i);
+--- a/kernel/libc/koslib/malloc.c
++++ b/kernel/libc/koslib/malloc.c
+@@ -1787,6 +1787,14 @@
+ 
+ #endif  /* KM_DEBUG */
+ 
++
++/* DCNetBoot: live-allocation counters, in committed chunk sizes so they agree
++ * with mallinfo(). Wrapping malloc from outside missed internal paths. */
++size_t   pop_malloc_live_bytes = 0;
++uint32_t pop_malloc_live_count = 0;
++
++static void pop_malloc_note(Void_t *m, int add);
++
+ Void_t* public_mALLOc(size_t bytes) {
+     Void_t* m;
+ 
+@@ -1841,6 +1849,7 @@
+     if(MALLOC_POSTACTION != 0) {
+     }
+ 
++    pop_malloc_note(m, 1);
+     return m;
+ }
+ 
+@@ -1860,6 +1869,8 @@
+         return;
+     }
+ 
++    pop_malloc_note(m, 0);
++
+ #ifdef KM_DBG
+ 
+ #ifdef KM_DBG_VERBOSE
+@@ -2007,7 +2018,14 @@
+     }
+ 
+ #else
+-    m = rEALLOc(m, bytes);
++    {
++        Void_t *old = m;
++
++        pop_malloc_note(old, 0);
++        m = rEALLOc(m, bytes);
++        /* A failed realloc leaves the old block live. */
++        pop_malloc_note(m ? m : (bytes ? old : NULL), 1);
++    }
+ #endif
+ 
+     if(MALLOC_POSTACTION != 0) {
+@@ -2065,6 +2083,7 @@
+ 
+ #else
+     m = mEMALIGn(alignment, bytes);
++    pop_malloc_note(m, 1);
+ #endif
+ 
+     if(MALLOC_POSTACTION != 0) {
+@@ -2139,6 +2158,7 @@
+ 
+ #else
+     m = cALLOc(n, elem_size);
++    pop_malloc_note(m, 1);
+ #endif
+ 
+     if(MALLOC_POSTACTION != 0) {
+@@ -2688,6 +2708,23 @@
+ /* Get size, ignoring use bits */
+ #define chunksize(p)         ((p)->size & ~(SIZE_BITS))
+ 
++/* DCNetBoot: defined here because it needs mem2chunk and chunksize. */
++static void pop_malloc_note(Void_t *m, int add) {
++    if(!m)
++        return;
++
++    size_t sz = chunksize(mem2chunk(m));
++
++    if(add) {
++        pop_malloc_live_bytes += sz;
++        pop_malloc_live_count++;
++    }
++    else {
++        pop_malloc_live_bytes -= sz;
++        pop_malloc_live_count--;
++    }
++}
++
+ 
+ /* Ptr to next physical malloc_chunk. */
+ #define next_chunk(p) ((mchunkptr)( ((char*)(p)) + ((p)->size & ~PREV_INUSE) ))

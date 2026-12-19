@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="560" viewBox="0 0 900 560" font-family="DejaVu Sans, Helvetica, Arial, sans-serif">
+  <style>
+    .title { font-size: 24px; font-weight: 700; fill: #2e3440; }
+    .sub   { font-size: 13px; fill: #5e6676; }
+    .addr  { font-size: 13px; fill: #3b4252; font-family: "DejaVu Sans Mono", Menlo, monospace; }
+    .name  { font-size: 15px; font-weight: 700; fill: #2e3440; }
+    .t     { font-size: 12.5px; fill: #3b4252; }
+  </style>
+  <rect width="900" height="560" fill="#fbfbf8"/>
+  <text x="40" y="48" class="title">Memory map (16 MB, 0x8C000000 - 0x8D000000)</text>
+  <text x="40" y="70" class="sub">Two KallistiOS instances share RAM; each is bounded by its link address and arch_stack_16m</text>
+
+  <!-- column: x=200..520 ; height proportional-ish -->
+  <g transform="translate(200,100)">
+    <!-- loader stack / heap -->
+    <rect y="0"   width="320" height="70"  fill="#e8eef7" stroke="#5a7bb5"/>
+    <text x="14" y="28" class="name">Loader</text>
+    <text x="14" y="50" class="t">text, data, bss, heap up; stack down</text>
+
+    <rect y="70"  width="320" height="34"  fill="#f8ecec" stroke="#b05a5a"/>
+    <text x="14" y="92" class="name">Resident block (128 KB)</text>
+
+    <rect y="104" width="320" height="300" fill="#fbf1e4" stroke="#c2873f"/>
+    <text x="14" y="132" class="name">Payload</text>
+    <text x="14" y="154" class="t">stack grows down from 0x8CEA0000</text>
+    <text x="14" y="380" class="t">text, data, bss, heap grow up</text>
+    <line x1="160" y1="170" x2="160" y2="200" stroke="#c2873f" stroke-width="2"/>
+    <path d="M154,194 L160,204 L166,194 z" fill="#c2873f"/>
+    <line x1="160" y1="360" x2="160" y2="330" stroke="#c2873f" stroke-width="2"/>
+    <path d="M154,336 L160,326 L166,336 z" fill="#c2873f"/>
+
+    <rect y="404" width="320" height="26"  fill="#eceff3" stroke="#9aa3b2"/>
+    <text x="14" y="422" class="t">BIOS / dcload (64 KB, untouched)</text>
+  </g>
+
+  <!-- addresses -->
+  <text x="185" y="105" class="addr" text-anchor="end">0x8D000000</text>
+  <text x="185" y="175" class="addr" text-anchor="end">0x8CEC0000</text>
+  <text x="185" y="209" class="addr" text-anchor="end">0x8CEA0000</text>
+  <text x="185" y="509" class="addr" text-anchor="end">0x8C010000</text>
+  <text x="185" y="535" class="addr" text-anchor="end">0x8C000000</text>
+
+  <!-- notes -->
+  <g transform="translate(545,100)">
+    <text x="0" y="20"  class="t">1280 KB. Links here via LOAD_OFFSET and</text>
+    <text x="0" y="38"  class="t">keeps KOS's default stack, so it never</text>
+    <text x="0" y="56"  class="t">reaches below its own base.</text>
+
+    <text x="0" y="92"  class="t">ABI version, server address, chain-load</text>
+    <text x="0" y="110" class="t">selection. Accessed only through P2.</text>
+
+    <text x="0" y="150" class="t">~13.6 MB. Written through the uncached P2</text>
+    <text x="0" y="168" class="t">alias and hashed before it runs.</text>
+    <text x="0" y="196" class="t">libpop overrides arch_stack_16m/32m to</text>
+    <text x="0" y="214" class="t">0x8CEA0000, which caps both the stack</text>
+    <text x="0" y="232" class="t">and the sbrk ceiling below the resident</text>
+    <text x="0" y="250" class="t">block. tools/pop-verify-payload rejects</text>
+    <text x="0" y="268" class="t">ELFs missing the override.</text>
+  </g>
+</svg>

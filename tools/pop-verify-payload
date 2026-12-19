@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Reject Dreamcast ELFs that violate DCNetBoot's chain-load memory ABI.
+
+Checks the entry point, the stack overrides, .bss size and stack headroom.
+
+    tools/pop-verify-payload payloads/foo/foo.elf
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PAYLOAD_BASE = 0x8C010000
+PAYLOAD_TOP = 0x8CEA0000
+BSS_STARTUP_LIMIT = 768 * 1024
+REQUIRED = {"_arch_stack_16m", "_arch_stack_32m"}
+
+
+def tool(name: str) -> str:
+    candidates = [name, f"sh-elf-{name}"]
+    kos_base = os.environ.get("KOS_BASE")
+    if kos_base:
+        candidates.append(str(Path(kos_base).parent / "sh-elf" / "bin" / f"sh-elf-{name}"))
+    for candidate in candidates:
+        found = shutil.which(candidate)
+        if found:
+            return found
+    raise RuntimeError(f"Dreamcast {name} tool not found")
+
+
+def output(command: list[str]) -> str:
+    return subprocess.run(command, check=True, text=True, capture_output=True).stdout
+
+
+def verify(path: Path) -> None:
+    if not path.is_file():
+        raise RuntimeError(f"payload ELF does not exist: {path}")
+    header = output([tool("readelf"), "-W", "-h", str(path)])
+    match = re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+)", header)
+    if not match or int(match.group(1), 16) != PAYLOAD_BASE:
+        raise RuntimeError(f"entry point must be 0x{PAYLOAD_BASE:08x}")
+
+    symbols = output([tool("nm"), "-g", str(path)])
+    found: set[str] = set()
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[-1] in REQUIRED:
+            if fields[-2] not in {"D", "A"}:
+                raise RuntimeError(f"{fields[-1]} is not a strong payload override ({fields[-2]})")
+            found.add(fields[-1])
+    missing = REQUIRED - found
+    if missing:
+        raise RuntimeError("missing DCNetBoot memory override(s): " + ", ".join(sorted(missing)))
+
+    sections = output([tool("readelf"), "-W", "-S", str(path)])
+    highest = PAYLOAD_BASE
+    section = re.compile(
+        r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-fA-F]+)\s+"
+        r"[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+(\S+)"
+    )
+    for line in sections.splitlines():
+        match = section.match(line)
+        if not match or "A" not in match.group(4):
+            continue
+        name=match.group(1);address,size=int(match.group(2),16),int(match.group(3),16)
+        if name==".bss" and size>BSS_STARTUP_LIMIT:
+            raise RuntimeError(
+                f"pre-main BSS is {size} bytes; move large buffers to runtime allocation "
+                f"(limit {BSS_STARTUP_LIMIT})"
+            )
+        if PAYLOAD_BASE <= address < PAYLOAD_TOP:
+            highest = max(highest, address + size)
+    if highest >= PAYLOAD_TOP - 64 * 1024:
+        raise RuntimeError(
+            f"allocated image ends at 0x{highest:08x}; payload stack needs 64 KiB below 0x{PAYLOAD_TOP:08x}"
+        )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("elf", type=Path)
+    args = parser.parse_args()
+    try:
+        verify(args.elf)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"payload ABI check failed: {error}", file=sys.stderr)
+        return 1
+    print(f"payload ABI verified: {args.elf}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

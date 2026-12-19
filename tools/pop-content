@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Publish a game's data directory into the content store as a CIN2 index.
+
+Each file is stored under its own hash; the index maps engine paths to those
+hashes and is itself an asset, so a game's data is one `content` hash in the
+catalogue. Shared files dedupe across titles, and changing one file means the
+console refetches only that file.
+
+    tools/pop-content <root> [--include data lua] [--max-bytes N]
+"""
+
+import argparse
+import hashlib
+import pathlib
+import shutil
+import struct
+import subprocess
+import sys
+
+# Used for a syntax check only; publishing still works without it.
+LUAC = shutil.which("luac5.4") or shutil.which("luac")
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+ASSETS = REPO / "content" / "assets"
+CHUNK_SIZE = 256 * 1024
+CHUNK_DOMAIN = b"POPL-CHUNK-v1\0"
+
+# Skip only editor/project files nothing loads at runtime. Engines may load
+# source formats such as .png or .tmx directly, so those are published.
+SKIP_SUFFIX = {".matched", ".psd", ".xcf", ".aseprite", ".bak"}
+SKIP_NAMES = {".DS_Store", "Thumbs.db"}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("root", help="directory to publish (the engine's disc root)")
+    ap.add_argument("--include", nargs="*", default=[],
+                    help="subdirectories to publish, relative to root")
+    ap.add_argument("--keep-sources", action="store_true",
+                    help="publish normally skipped editor files too")
+    ap.add_argument("--max-bytes", type=int, default=None,
+                    help="optionally skip individual files larger than this")
+    ap.add_argument("--out", default=str(REPO / "content" / "index.bin"))
+    ap.add_argument("--assets", default=str(ASSETS),
+                    help="content-addressed blob directory")
+    args = ap.parse_args()
+
+    root = pathlib.Path(args.root).resolve()
+
+    if not root.is_dir():
+        sys.exit(f"not a directory: {root}")
+
+    assets = pathlib.Path(args.assets)
+    assets.mkdir(parents=True, exist_ok=True)
+
+    roots = [root / d for d in args.include] if args.include else [root]
+    files, seen, total, skipped, dropped_big = [], set(), 0, 0, []
+
+    for sub in roots:
+        if not sub.exists():
+            print(f"  (no {sub.relative_to(root)}, skipping)", file=sys.stderr)
+            continue
+
+        # --include entries may be directories or single files.
+        walk = [sub] if sub.is_file() else sorted(p for p in sub.rglob("*") if p.is_file())
+
+        for path in walk:
+            rel = path.relative_to(root).as_posix()
+            if rel in seen:
+                continue
+            seen.add(rel)
+
+            if not args.keep_sources and (path.suffix in SKIP_SUFFIX
+                                          or path.name in SKIP_NAMES):
+                skipped += 1
+                continue
+
+            # pop_vfs rejects index paths containing spaces, so skip them here.
+            if " " in rel:
+                print(f"  SKIP (space in name): {rel}", file=sys.stderr)
+                skipped += 1
+                continue
+
+            # A Lua syntax error surfaces on the console as a nil module and
+            # a far-away crash, so catch it here.
+            if path.suffix == ".lua" and LUAC:
+                bad = subprocess.run([LUAC, "-p", str(path)],
+                                     capture_output=True, text=True)
+                if bad.returncode != 0:
+                    sys.exit(f"REFUSING TO PUBLISH -- {rel} does not parse:\n"
+                             f"  {bad.stderr.strip()}")
+
+            data = path.read_bytes()
+
+            if args.max_bytes is not None and len(data) > args.max_bytes:
+                dropped_big.append((rel, len(data)))
+                continue
+
+            aid = hashlib.blake2s(data).digest()[:16].hex()
+            (assets / aid).write_bytes(data)
+            whole = bytes.fromhex(aid)
+            chunks = []
+            for i, off in enumerate(range(0, len(data), CHUNK_SIZE)):
+                part = data[off:off + CHUNK_SIZE]
+                framed = (CHUNK_DOMAIN + whole + struct.pack("<QII", len(data), i,
+                                                              len(part)) + part)
+                chunks.append(hashlib.blake2s(framed).digest()[:16])
+            files.append((rel.encode(), whole, len(data), chunks))
+            total += len(data)
+
+    if not files:
+        sys.exit("nothing to publish")
+
+    # CIN2: 32-byte header, 40-byte records, flat 16-byte chunk hashes, paths.
+    # The console copies paths and hashes into its mount table, so the index
+    # asset can be freed after mounting.
+    header_size = 32
+    records_off = header_size
+    hashes_off = records_off + 40 * len(files)
+    strings_off = hashes_off + 16 * sum(len(f[3]) for f in files)
+    records, hashes, strings = bytearray(), bytearray(), bytearray()
+    first_chunk = 0
+    for path, whole, size, chunk_ids in files:
+        records += struct.pack("<IHHQ16sII", len(strings), len(path), 0, size,
+                               whole, first_chunk, len(chunk_ids))
+        hashes += b"".join(chunk_ids)
+        strings += path
+        first_chunk += len(chunk_ids)
+    total_size = strings_off + len(strings)
+    doc = (struct.pack("<4sHHIIIIII", b"CIN2", 2, header_size, CHUNK_SIZE,
+                       len(files), records_off, hashes_off, strings_off,
+                       total_size) + records + hashes + strings)
+    out = pathlib.Path(args.out)
+    out.write_bytes(doc)
+
+    # This hash goes in the catalogue's `content` field.
+    index_id = hashlib.blake2s(doc).digest()[:16].hex()
+    (assets / index_id).write_bytes(doc)
+
+    print(f"  {len(files)} files, {total / 1048576:.1f} MB payload"
+          + ("" if LUAC else "   (no luac: Lua NOT syntax-checked)"))
+
+    if skipped:
+        print(f"  {skipped} source-side files skipped (--keep-sources to include)")
+
+    # Report drops loudly; a missing file otherwise shows up as an obscure
+    # runtime failure.
+    for rel, size in dropped_big:
+        print(f"  DROPPED (over --max-bytes): {rel}  {size / 1048576:.1f} MB")
+
+    print(f"\n  index {index_id} {len(doc)}")
+    return index_id
+
+
+if __name__ == "__main__":
+    main()
